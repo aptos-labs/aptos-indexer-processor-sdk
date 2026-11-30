@@ -22,6 +22,8 @@ jobs:
 
       - name: Determine Next Version
         id: next-version
+        env:
+          RELEASE_TYPE: ${{ github.event.inputs.release_type }}
         run: |
           # Get the latest tag that matches our pattern
           latest_tag=$(git tag -l "aptos-indexer-sdk-v*" | sort -V | tail -n 1)
@@ -38,7 +40,7 @@ jobs:
           minor=$(echo $version | cut -d. -f2)
           patch=$(echo $version | cut -d. -f3)
           
-          if [ "${{ github.event.inputs.release_type }}" = "release patch" ]; then
+          if [ "$RELEASE_TYPE" = "release patch" ]; then
             # Increment patch version
             new_version="${major}.${minor}.$((patch + 1))"
           else
@@ -51,9 +53,11 @@ jobs:
           echo "Next version will be: aptos-indexer-sdk-v${new_version}"
 
       - name: Create and Push Tag
+        env:
+          NEXT_TAG: ${{ steps.next-version.outputs.next_tag }}
         run: |
-          git tag ${{ steps.next-version.outputs.next_tag }}
-          git push origin ${{ steps.next-version.outputs.next_tag }}
+          git tag "$NEXT_TAG"
+          git push origin "$NEXT_TAG"
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
