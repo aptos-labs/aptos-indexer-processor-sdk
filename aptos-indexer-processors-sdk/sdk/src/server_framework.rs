@@ -212,14 +212,15 @@ pub async fn register_probes_and_metrics_handler(
     );
     init_step_metrics_registry(&mut registry);
     init_channel_metrics_registry(&mut registry);
-    AutometricsSettings::builder()
+    let settings = AutometricsSettings::builder()
         .prometheus_client_registry(registry)
         .init();
+    let registry = settings.prometheus_client_registry();
 
     let router = if health_checks.is_empty() {
         Router::new()
             .route("/healthz", get(StatusCode::OK))
-            .route("/metrics", get(metrics_handler))
+            .route("/metrics", get(move || metrics_handler(registry)))
     } else {
         Router::new()
             .route(
@@ -229,7 +230,7 @@ pub async fn register_probes_and_metrics_handler(
                     move || health_handler(checks.clone())
                 }),
             )
-            .route("/metrics", get(metrics_handler))
+            .route("/metrics", get(move || metrics_handler(registry)))
     };
 
     #[cfg(target_os = "linux")]
@@ -262,9 +263,10 @@ async fn health_handler(checks: Vec<Arc<dyn HealthCheck>>) -> impl IntoResponse 
     }
 }
 
-async fn metrics_handler() -> impl IntoResponse {
-    match autometrics::prometheus_exporter::encode_to_string() {
-        Ok(prometheus_client_rust_metrics) => (
+async fn metrics_handler(registry: &Registry) -> impl IntoResponse {
+    let mut prometheus_client_rust_metrics = String::new();
+    match prometheus_client::encoding::text::encode(&mut prometheus_client_rust_metrics, registry) {
+        Ok(()) => (
             StatusCode::OK,
             [("Content-Type", "text/plain; version=0.0.4")],
             prometheus_client_rust_metrics,
@@ -427,5 +429,34 @@ mod tests {
 
         let svg_str = String::from_utf8(svg).expect("flamegraph should be valid UTF-8");
         assert!(svg_str.contains("<svg"), "expected SVG flamegraph output");
+    }
+
+    #[tokio::test]
+    async fn test_metrics_handler() {
+        let mut registry = Registry::with_labels([("service".into(), "test".into())].into_iter());
+        init_step_metrics_registry(&mut registry);
+        init_channel_metrics_registry(&mut registry);
+        let settings = AutometricsSettings::builder()
+            .prometheus_client_registry(registry)
+            .init();
+
+        let response = metrics_handler(settings.prometheus_client_registry())
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; version=0.0.4")
+        );
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("failed to read response body");
+        let body_str = String::from_utf8(body.to_vec()).expect("metrics should be valid UTF-8");
+        assert!(body_str.contains("aptos_procsdk_step__latest_processed_version"));
+        assert!(body_str.contains("aptos_procsdk_channel__sent_messages_count"));
     }
 }
