@@ -4,6 +4,9 @@ All notable changes to theSDK will be captured in this file. This changelog is w
 
 ## Unreleased
 
+- `get_chain_id` now tries the primary and then each `backup_endpoints` entry, retrying each with backoff per `reconnection_config` and sending each endpoint's own `auth_token`. Connect and request are bounded by `reconnection_config.timeout_secs`. Previously it made a single attempt against the primary with no connect timeout, so one transient error at startup failed the processor even when backups were configured.
+- `get_stream` fails over to `backup_endpoints` the same way instead of only using the primary.
+
 ## 2.2.1 (2026-03-02)
 
 - Added exponential backoff with configurable jitter for transaction stream reconnects, using `tokio-retry`'s `ExponentialBackoff`. This mitigates GRPC rate limiting and prevents processor crash-loops during reconnection storms.

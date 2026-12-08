@@ -75,12 +75,56 @@ pub fn grpc_request_builder(
 }
 
 /// Given a `TransactionStreamConfig`, this function will return a stream of transactions
-/// using the primary endpoint. It also handles timeouts and retries.
+/// from the first endpoint that serves one, trying the primary and then each backup.
+/// It also handles timeouts and retries.
 pub async fn get_stream(
     transaction_stream_config: TransactionStreamConfig,
 ) -> Result<Response<Streaming<TransactionsResponse>>> {
-    let endpoints = transaction_stream_config.get_endpoints();
-    get_stream_for_endpoint(transaction_stream_config, &endpoints[0]).await
+    try_each_endpoint(&transaction_stream_config, "open stream", |endpoint| {
+        let config = transaction_stream_config.clone();
+        async move { get_stream_for_endpoint(config, &endpoint).await }
+    })
+    .await
+}
+
+/// Runs `attempt` against the primary and then each backup endpoint, returning the
+/// first success or, if every endpoint fails, the last error.
+async fn try_each_endpoint<T, F, Fut>(
+    transaction_stream_config: &TransactionStreamConfig,
+    operation: &str,
+    attempt: F,
+) -> Result<T>
+where
+    F: Fn(Endpoint) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut last_error = None;
+    for endpoint in transaction_stream_config.get_endpoints() {
+        match attempt(endpoint.clone()).await {
+            Ok(result) => {
+                if !endpoint.is_primary {
+                    info!(
+                        stream_address = endpoint.address.to_string(),
+                        is_primary = endpoint.is_primary,
+                        "[Transaction Stream] {} succeeded using backup endpoint",
+                        operation
+                    );
+                }
+                return Ok(result);
+            },
+            Err(e) => {
+                warn!(
+                    stream_address = endpoint.address.to_string(),
+                    is_primary = endpoint.is_primary,
+                    error = ?e,
+                    "[Transaction Stream] Failed to {} on endpoint, trying next",
+                    operation
+                );
+                last_error = Some(e.context(format!("{} on {}", operation, endpoint.address)));
+            },
+        }
+    }
+    Err(last_error.unwrap_or_else(|| unreachable!("at least one endpoint always exists")))
 }
 
 /// Given a `TransactionStreamConfig` and endpoint, returns a stream of transactions.
@@ -260,31 +304,67 @@ pub async fn get_stream_for_endpoint(
     }
 }
 
-/// Helper function to get the chain id from the stream.
+/// Helper function to get the chain id from the stream. Tries the primary and then each
+/// backup endpoint, retrying each with backoff per `reconnection_config`, and returns the
+/// chain id from the first endpoint that answers.
 pub async fn get_chain_id(transaction_stream_config: TransactionStreamConfig) -> Result<u64> {
+    try_each_endpoint(&transaction_stream_config, "get chain id", |endpoint| {
+        let config = transaction_stream_config.clone();
+        async move { get_chain_id_for_endpoint(&config, &endpoint).await }
+    })
+    .await
+}
+
+async fn get_chain_id_for_endpoint(
+    transaction_stream_config: &TransactionStreamConfig,
+    endpoint: &Endpoint,
+) -> Result<u64> {
+    let reconnection = &transaction_stream_config.reconnection_config;
+    let mut retry_count: u64 = 0;
+    let mut backoff = reconnection
+        .backoff_iter()
+        .take(reconnection.max_retries as usize);
+    loop {
+        match get_chain_id_once(transaction_stream_config, endpoint).await {
+            Ok(chain_id) => return Ok(chain_id),
+            Err(e) => {
+                warn!(
+                    stream_address = endpoint.address.to_string(),
+                    is_primary = endpoint.is_primary,
+                    retry_count = retry_count + 1,
+                    error = ?e,
+                    "[Transaction Stream] Error getting chain id. Retrying..."
+                );
+                if wait_for_next_retry(&mut backoff, &mut retry_count)
+                    .await
+                    .is_none()
+                {
+                    return Err(e);
+                }
+            },
+        }
+    }
+}
+
+async fn get_chain_id_once(
+    transaction_stream_config: &TransactionStreamConfig,
+    endpoint: &Endpoint,
+) -> Result<u64> {
+    let stream_address = endpoint.address.to_string();
+    let reconnection = &transaction_stream_config.reconnection_config;
     info!(
-        stream_address = transaction_stream_config
-            .indexer_grpc_data_service_address
-            .to_string(),
+        stream_address = stream_address,
+        is_primary = endpoint.is_primary,
         "[Transaction Stream] Connecting to GRPC stream to get chain id",
     );
 
     // Minimal channel setup for a single query
-    let mut channel = Channel::from_shared(
-        transaction_stream_config
-            .indexer_grpc_data_service_address
-            .to_string(),
-    )
-    .expect(
+    let mut channel = Channel::from_shared(stream_address.clone()).expect(
         "[Transaction Stream] Failed to build GRPC channel, perhaps because the data service URL is invalid",
     );
 
     // Add TLS if needed
-    if transaction_stream_config
-        .indexer_grpc_data_service_address
-        .scheme()
-        == "https"
-    {
+    if endpoint.address.scheme() == "https" {
         channel = channel
             .tls_config(ClientTlsConfig::new())
             .expect("[Transaction Stream] Failed to create TLS config");
@@ -294,25 +374,25 @@ pub async fn get_chain_id(transaction_stream_config: TransactionStreamConfig) ->
     let request = grpc_request_builder(
         None,
         Some(1),
-        transaction_stream_config.auth_token.clone(),
+        endpoint.auth_token.clone(),
         transaction_stream_config.request_name_header.clone(),
         transaction_stream_config.additional_headers.clone(),
         transaction_stream_config.transaction_filter.clone(),
     );
 
-    let response = RawDataClient::connect(channel)
-        .await?
-        .get_transactions(request)
-        .await?;
+    let mut client = timeout(reconnection.timeout(), RawDataClient::connect(channel))
+        .await
+        .map_err(|_| anyhow!("Timed out connecting to GRPC client"))??;
+    let response = timeout(reconnection.timeout(), client.get_transactions(request))
+        .await
+        .map_err(|_| anyhow!("Timeout making grpc request"))??;
     let connection_id = match response.metadata().get(GRPC_CONNECTION_ID) {
         Some(connection_id) => connection_id.to_str().unwrap().to_string(),
         None => "".to_string(),
     };
     let mut resp_stream = response.into_inner();
     info!(
-        stream_address = transaction_stream_config
-            .indexer_grpc_data_service_address
-            .to_string(),
+        stream_address = stream_address,
         connection_id = connection_id,
         "[Transaction Stream] Successfully connected to GRPC stream to get chain id",
     );
@@ -329,9 +409,7 @@ pub async fn get_chain_id(transaction_stream_config: TransactionStreamConfig) ->
                 Some(chain_id) => Ok(chain_id),
                 None => {
                     error!(
-                        stream_address = transaction_stream_config
-                            .indexer_grpc_data_service_address
-                            .to_string(),
+                        stream_address = stream_address,
                         connection_id = connection_id,
                         "[Transaction Stream] Chain Id doesn't exist."
                     );
@@ -340,7 +418,7 @@ pub async fn get_chain_id(transaction_stream_config: TransactionStreamConfig) ->
             },
             Some(Err(rpc_error)) => {
                 error!(
-                    stream_address = transaction_stream_config.indexer_grpc_data_service_address.to_string(),
+                    stream_address = stream_address,
                     connection_id = connection_id,
                     error = ?rpc_error,
                     "[Transaction Stream] Error receiving datastream response for chain id"
@@ -349,9 +427,7 @@ pub async fn get_chain_id(transaction_stream_config: TransactionStreamConfig) ->
             },
             None => {
                 error!(
-                    stream_address = transaction_stream_config
-                        .indexer_grpc_data_service_address
-                        .to_string(),
+                    stream_address = stream_address,
                     connection_id = connection_id,
                     "[Transaction Stream] Stream ended before getting response for chain id"
                 );
@@ -361,7 +437,7 @@ pub async fn get_chain_id(transaction_stream_config: TransactionStreamConfig) ->
         // Timeout receiving datastream response
         Err(e) => {
             warn!(
-                stream_address = transaction_stream_config.indexer_grpc_data_service_address.to_string(),
+                stream_address = stream_address,
                 connection_id = connection_id,
                 start_version = transaction_stream_config.starting_version,
                 end_version = transaction_stream_config.request_ending_version,
