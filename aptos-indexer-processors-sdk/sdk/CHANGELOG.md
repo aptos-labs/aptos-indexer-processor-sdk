@@ -4,6 +4,9 @@ All notable changes to theSDK will be captured in this file. This changelog is w
 
 ## Unreleased
 
+- Updated `aptos-protos` and `aptos-transaction-filter` to an aptos-core revision with the ML-DSA-44 public key and signature types. Multisig transactions with a script payload now appear in the cleaned payload.
+- Updated to Rust 1.100, which that aptos-core revision requires.
+
 ## 2.2.1 (2026-03-02)
 
 - Added exponential backoff with configurable jitter for transaction stream reconnects, using `tokio-retry`'s `ExponentialBackoff`. This mitigates GRPC rate limiting and prevents processor crash-loops during reconnection storms.

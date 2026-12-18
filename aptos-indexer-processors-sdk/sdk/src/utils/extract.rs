@@ -314,6 +314,7 @@ pub fn get_clean_entry_function_payload_from_user_request(
                     MultisigPayloadType::EntryFunctionPayload(payload) => {
                         Some(get_clean_entry_function_payload(payload, version))
                     },
+                    MultisigPayloadType::ScriptPayload(_) => None,
                 }
             } else {
                 None
@@ -330,6 +331,7 @@ pub fn get_clean_entry_function_payload_from_user_request(
                             MultisigPayloadType::EntryFunctionPayload(payload) => {
                                 Some(get_clean_entry_function_payload(payload, version))
                             },
+                            MultisigPayloadType::ScriptPayload(_) => None,
                         }
                     } else {
                         None
@@ -367,6 +369,13 @@ fn get_clean_multisig_payload(inner: &MultisigPayload, version: i64) -> Multisig
         let payload_clean = match payload.payload.as_ref().unwrap() {
             MultisigPayloadType::EntryFunctionPayload(payload) => {
                 let clean = get_clean_entry_function_payload(payload, version);
+                Some(serde_json::to_value(clean).unwrap_or_else(|_| {
+                    error!(version = version, "Unable to serialize payload into value");
+                    panic!()
+                }))
+            },
+            MultisigPayloadType::ScriptPayload(payload) => {
+                let clean = get_clean_script_payload(payload, version);
                 Some(serde_json::to_value(clean).unwrap_or_else(|_| {
                     error!(version = version, "Unable to serialize payload into value");
                     panic!()
