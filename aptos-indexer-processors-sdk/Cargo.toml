@@ -16,7 +16,7 @@ homepage = "https://aptoslabs.com"
 license = "Apache-2.0"
 publish = false
 repository = "https://github.com/aptos-labs/aptos-indexer-processor-sdk"
-rust-version = "1.93.1"
+rust-version = "1.100"
 
 [workspace.dependencies]
 aptos-indexer-processor-sdk = { path = "sdk" }
@@ -27,8 +27,8 @@ sample = { path = "sample" }
 
 ahash = { version = "0.8.7", features = ["serde"] }
 anyhow = "1.0.98"
-aptos-protos = { git = "https://github.com/aptos-labs/aptos-core.git", rev = "a9d20cdaea4b30ded5f1eeebc328bda983be8749" }
-aptos-transaction-filter = { git = "https://github.com/aptos-labs/aptos-core.git", rev = "a9d20cdaea4b30ded5f1eeebc328bda983be8749" }
+aptos-protos = { git = "https://github.com/aptos-labs/aptos-core.git", rev = "b7d7c56eeb936c48935d57335ac940ca656983e4" }
+aptos-transaction-filter = { git = "https://github.com/aptos-labs/aptos-core.git", rev = "b7d7c56eeb936c48935d57335ac940ca656983e4" }
 async-trait = "0.1.80"
 autometrics = { version = "3.0.0", features = ["prometheus-client-0_22"] }
 axum = "0.7.5"

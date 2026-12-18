@@ -10,7 +10,7 @@ homepage = "https://aptoslabs.com"
 license = "Apache-2.0"
 publish = false
 repository = "https://github.com/aptos-labs/aptos-indexer-processor-sdk"
-rust-version = "1.93.1"
+rust-version = "1.100"
 
 [workspace.dependencies]
 postgres-basic-events-example = { path = "postgres-basic-events-example" }
