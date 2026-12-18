@@ -2,7 +2,7 @@
 
 All notable changes to theSDK will be captured in this file. This changelog is written by hand for now. It adheres to the format set out by [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## Unreleased
+## 2.5.0 (2026-12-18)
 
 - Updated `aptos-protos` and `aptos-transaction-filter` to an aptos-core revision with the ML-DSA-44 public key and signature types. Multisig transactions with a script payload now appear in the cleaned payload.
 - Updated to Rust 1.100, which that aptos-core revision requires.
