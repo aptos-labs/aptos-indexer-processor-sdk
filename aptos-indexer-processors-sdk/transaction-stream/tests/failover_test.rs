@@ -1,6 +1,6 @@
 use aptos_indexer_transaction_stream::{
     config::{Endpoint, ReconnectionConfig, TransactionStreamConfig},
-    transaction_stream::TransactionStream,
+    transaction_stream::{TransactionStream, get_chain_id, get_stream},
 };
 use aptos_protos::indexer::v1::{
     GetTransactionsRequest, TransactionsResponse,
@@ -10,7 +10,7 @@ use futures::Stream;
 use std::{
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -135,6 +135,60 @@ impl WorkingMockGrpcServer {
             let _ = server.serve_with_incoming(stream).await;
         });
         Ok(bound_addr.port())
+    }
+}
+
+pub struct AuthRecordingMockGrpcServer {
+    authorization: Arc<Mutex<Option<String>>>,
+}
+
+#[tonic::async_trait]
+impl RawData for AuthRecordingMockGrpcServer {
+    type GetTransactionsStream = ResponseStream;
+
+    async fn get_transactions(
+        &self,
+        req: Request<GetTransactionsRequest>,
+    ) -> Result<Response<Self::GetTransactionsStream>, Status> {
+        *self.authorization.lock().unwrap() = req
+            .metadata()
+            .get("authorization")
+            .map(|v| v.to_str().unwrap().to_string());
+        Ok(Response::new(Box::pin(WorkingResponseStream::new(0, 0))))
+    }
+}
+
+impl AuthRecordingMockGrpcServer {
+    pub fn new(authorization: Arc<Mutex<Option<String>>>) -> Self {
+        Self { authorization }
+    }
+
+    pub async fn run(self) -> anyhow::Result<u16> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bound_addr = listener.local_addr()?;
+        let stream = TcpListenerStream::new(listener);
+        let server = Server::builder().add_service(
+            RawDataServer::new(self)
+                .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+                .send_compressed(tonic::codec::CompressionEncoding::Zstd),
+        );
+        tokio::spawn(async move {
+            let _ = server.serve_with_incoming(stream).await;
+        });
+        Ok(bound_addr.port())
+    }
+}
+
+async fn closed_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn backup_endpoint(port: u16, auth_token: Option<&str>) -> Endpoint {
+    Endpoint {
+        address: Url::parse(&format!("http://127.0.0.1:{}", port)).unwrap(),
+        auth_token: auth_token.map(str::to_string),
+        is_primary: false,
     }
 }
 
@@ -372,6 +426,126 @@ async fn test_exponential_backoff_reconnection() {
         "Expected at least ~300ms from exponential backoff (100+200), but got {:?}",
         elapsed
     );
+}
+
+#[tokio::test]
+async fn test_get_chain_id_retries_primary_then_fails_over_to_backup() {
+    let primary_connection_count = Arc::new(AtomicU64::new(0));
+    let primary_port = FailingMockGrpcServer::new(primary_connection_count.clone())
+        .run()
+        .await
+        .expect("Failed to start primary server");
+    let backup_connection_count = Arc::new(AtomicU64::new(0));
+    let backup_port = WorkingMockGrpcServer::new(backup_connection_count.clone(), 0)
+        .run()
+        .await
+        .expect("Failed to start backup server");
+
+    let mut config = create_base_config(primary_port);
+    config.backup_endpoints = vec![backup_endpoint(backup_port, None)];
+
+    let chain_id = get_chain_id(config)
+        .await
+        .expect("Should get chain id from backup after primary fails");
+
+    assert_eq!(chain_id, 1);
+    assert_eq!(
+        primary_connection_count.load(Ordering::SeqCst),
+        3,
+        "Primary should get 1 attempt + max_retries (2) before failover"
+    );
+    assert_eq!(backup_connection_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_get_chain_id_fails_over_when_primary_is_unreachable() {
+    let backup_port = WorkingMockGrpcServer::new(Arc::new(AtomicU64::new(0)), 0)
+        .run()
+        .await
+        .expect("Failed to start backup server");
+
+    let mut config = create_base_config(closed_port().await);
+    config.backup_endpoints = vec![backup_endpoint(backup_port, None)];
+
+    let chain_id = get_chain_id(config)
+        .await
+        .expect("Should get chain id from backup when primary refuses connections");
+    assert_eq!(chain_id, 1);
+}
+
+#[tokio::test]
+async fn test_get_chain_id_all_endpoints_exhausted() {
+    let primary_connection_count = Arc::new(AtomicU64::new(0));
+    let primary_port = FailingMockGrpcServer::new(primary_connection_count.clone())
+        .run()
+        .await
+        .expect("Failed to start primary server");
+    let backup_connection_count = Arc::new(AtomicU64::new(0));
+    let backup_port = FailingMockGrpcServer::new(backup_connection_count.clone())
+        .run()
+        .await
+        .expect("Failed to start backup server");
+
+    let mut config = create_base_config(primary_port);
+    config.backup_endpoints = vec![backup_endpoint(backup_port, None)];
+
+    let err = get_chain_id(config)
+        .await
+        .expect_err("Should fail when all endpoints exhausted");
+
+    assert_eq!(primary_connection_count.load(Ordering::SeqCst), 3);
+    assert_eq!(backup_connection_count.load(Ordering::SeqCst), 3);
+    let message = format!("{:#}", err);
+    assert!(
+        message.contains(&format!("127.0.0.1:{}", backup_port)),
+        "Error should name the last endpoint tried: {}",
+        message
+    );
+}
+
+#[tokio::test]
+async fn test_get_chain_id_sends_each_endpoints_own_auth_token() {
+    let authorization = Arc::new(Mutex::new(None));
+    let backup_port = AuthRecordingMockGrpcServer::new(authorization.clone())
+        .run()
+        .await
+        .expect("Failed to start backup server");
+
+    let mut config = create_base_config(closed_port().await);
+    config.backup_endpoints = vec![backup_endpoint(backup_port, Some("backup_token"))];
+
+    get_chain_id(config)
+        .await
+        .expect("Should get chain id from backup");
+
+    assert_eq!(
+        authorization.lock().unwrap().as_deref(),
+        Some("Bearer backup_token")
+    );
+}
+
+#[tokio::test]
+async fn test_get_stream_fails_over_to_backup() {
+    let primary_connection_count = Arc::new(AtomicU64::new(0));
+    let primary_port = FailingMockGrpcServer::new(primary_connection_count.clone())
+        .run()
+        .await
+        .expect("Failed to start primary server");
+    let backup_connection_count = Arc::new(AtomicU64::new(0));
+    let backup_port = WorkingMockGrpcServer::new(backup_connection_count.clone(), 0)
+        .run()
+        .await
+        .expect("Failed to start backup server");
+
+    let mut config = create_base_config(primary_port);
+    config.backup_endpoints = vec![backup_endpoint(backup_port, None)];
+
+    get_stream(config)
+        .await
+        .expect("Should open a stream on the backup after primary fails");
+
+    assert!(primary_connection_count.load(Ordering::SeqCst) > 0);
+    assert_eq!(backup_connection_count.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
